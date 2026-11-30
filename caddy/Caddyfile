@@ -22,5 +22,9 @@
 
 # Keycloak
 {$AUTH_DOMAIN} {
+	# Admin Oberfläche von außen sperren. Verwaltet wird auf dem Server mit kcadm.sh
+	# im Container (geht direkt an keycloak:8080, nicht über Caddy).
+	@admin path /admin /admin/*
+	respond @admin 403
 	reverse_proxy keycloak:8080
 }

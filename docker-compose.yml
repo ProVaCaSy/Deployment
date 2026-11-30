@@ -30,11 +30,24 @@ services:
 
   frontend:
     image: ghcr.io/provacasy/frontend:${IMAGE_TAG:-latest}
+    # Adressen für das Frontend. Beim Start schreibt der Container daraus die config.js
+    # (docker/40-app-config.sh im Frontend Repo), dasselbe Image läuft so überall.
+    environment:
+      API_URL: https://${API_DOMAIN}/api
+      KEYCLOAK_URL: https://${AUTH_DOMAIN}
+      KEYCLOAK_REALM: hse
+      KEYCLOAK_CLIENT_ID: provacasy-frontend
+      USE_MOCKS: "false"
+    mem_limit: 64m
     restart: unless-stopped
 
   backend:
     image: ghcr.io/provacasy/backend:${IMAGE_TAG:-latest}
+    # Die VM hat nur 2 GB RAM. Grenzen pro Container, damit einer nicht alle anderen verdrängt.
+    mem_limit: 512m
     environment:
+      # Java nimmt sonst nur 25 % der Grenze als Heap, so sind es 75 %
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=75
       # Im Container bleibt das Backend auf 8080 (Caddy leitet an backend:8080), lokal gilt 8081 aus application.properties
       SERVER_PORT: "8080"
       SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/provacasy
@@ -60,6 +73,7 @@ services:
       POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD fehlt, in .env.bwcloud setzen und mit --env-file .env.bwcloud starten}
     volumes:
       - db-data:/var/lib/postgresql/data
+    mem_limit: 256m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U provacasy -d provacasy"]
       interval: 5s
@@ -76,6 +90,7 @@ services:
       POSTGRES_PASSWORD: ${KC_DB_PASSWORD:?KC_DB_PASSWORD fehlt, in .env.bwcloud setzen und mit --env-file .env.bwcloud starten}
     volumes:
       - keycloak-db-data:/var/lib/postgresql/data
+    mem_limit: 256m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]
       interval: 5s
@@ -97,8 +112,14 @@ services:
       KC_HOSTNAME: https://${AUTH_DOMAIN}
       KC_HTTP_ENABLED: "true"
       KC_PROXY_HEADERS: xforwarded
+      # Wird beim Realm Import in hse-realm.json eingesetzt (${APP_DOMAIN} bei den Redirect URIs)
+      APP_DOMAIN: ${APP_DOMAIN}
+    # Keycloak passt die Heap Größe selbst an die Grenze an (70 %)
+    mem_limit: 768m
     volumes:
-      - ./keycloak:/opt/keycloak/data/import:ro
+      # Realm ohne Demo Benutzer (Server ist öffentlich). Die Konten werden nach dem Start
+      # mit kcadm.sh angelegt, damit keine Passwörter im Repo stehen.
+      - ./keycloak-server:/opt/keycloak/data/import:ro
     depends_on:
       keycloak-db:
         condition: service_healthy
@@ -110,6 +131,7 @@ services:
     image: mailhog/mailhog
     ports:
       - "127.0.0.1:8025:8025"
+    mem_limit: 64m
     restart: unless-stopped
 
 volumes:
