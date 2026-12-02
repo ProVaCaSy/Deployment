@@ -115,9 +115,9 @@ Nach `down -v` ist die Datenbank leer und der Realm wird neu importiert.
 
 ## Komplette Umgebung im Container (Test-VM)
 
-`docker-compose.yml` startet alles als Container, so wie es auf dem Server in der bwCloud läuft: Caddy als einziger Eingang (Ports 80 und 443), dazu Frontend, Backend, Keycloak, beide Datenbanken und MailHog. Caddy leitet anhand der Domain weiter und holt die HTTPS Zertifikate selbst (Let's Encrypt), deshalb braucht jeder Dienst eine eigene Domain.
+`docker-compose.yml` startet alles als Container, so wie es auf dem Server in der bwCloud läuft: Caddy als einziger Eingang (Ports 80 und 443), dazu Frontend, Backend, Keycloak, beide Datenbanken und MailHog. Caddy leitet anhand der Domain weiter und holt die HTTPS Zertifikate selbst (Let's Encrypt), deshalb braucht jeder Dienst eine eigene Domain. Keycloak lädt dabei den Realm aus `keycloak-server/hse-realm.json`: ohne Demo-Benutzer, mit `sslRequired: external` und der Frontend-Domain als Platzhalter `${APP_DOMAIN}`, den Keycloak beim Import durch den Wert aus der `.env.bwcloud` ersetzt.
 
-> **Achtung:** Der Realm in `keycloak/hse-realm.json` enthält die Demo-Benutzer mit Passwort gleich Benutzername. Für eine von außen erreichbare VM ist er nicht geeignet. Ein eigener Realm ohne Demo-Benutzer ist in Arbeit. Bis dahin diese Variante nicht auf dem Server starten.
+> **Hinweis:** Weil der Server von außen erreichbar ist, gibt es in dieser Variante keine Benutzer mit Passwort gleich Benutzername. Demo-Konten legt man nach dem Start mit einem Skript an (Schritt 5). Die Passwörter werden dabei eingetippt und landen nie im Repository.
 
 ### 1. .env.bwcloud anlegen
 
@@ -165,6 +165,33 @@ curl -s -o /dev/null -w "%{http_code} -> %{redirect_url}\n" http://app.localhost
 
 Im Browser: https://app.localhost und https://auth.localhost/realms/hse/account
 
+### 5. Demo-Konten anlegen
+
+Keycloak muss laufen. Das Skript fragt nach dem Admin-Passwort (`KC_ADMIN_PASSWORD` aus der `.env.bwcloud`) und nach einem gemeinsamen Passwort für alle Demo-Konten. Konten, die es schon gibt, überspringt es.
+
+```bash
+./scripts/create-demo-users.sh
+```
+
+| Benutzer | Name | Gruppe | Rolle in der App |
+|----------|------|--------|------------------|
+| demo-prof1 | Paul Albrecht | professors | Professor |
+| demo-prof2 | Petra Brandt | professors | Professor |
+| demo-prof3 | Peter Conrad | professors | Professor |
+| demo-sekretariat | Sarah Seidel | staff | Sekretariat |
+| demo-dekanat | Daniel Decker | dekanat | Dekanat |
+| demo-gast | Gustav Gast | keine | keine Rolle, sieht nur die Landing Page |
+
+Passwort aller Demo-Konten später ändern:
+
+```bash
+KC="docker compose --env-file .env.bwcloud exec -T keycloak /opt/keycloak/bin/kcadm.sh"
+$KC config credentials --server http://localhost:8080 --realm master --user admin --password "$(grep ^KC_ADMIN_PASSWORD .env.bwcloud | cut -d= -f2)"
+read -rs -p "Neues Demo Passwort: " PW; echo
+for u in demo-prof1 demo-prof2 demo-prof3 demo-sekretariat demo-dekanat demo-gast; do $KC set-password -r hse --username $u --new-password "$PW"; done
+unset PW
+```
+
 ### MailHog auf der VM
 
 Die Weboberfläche ist nur auf der VM selbst erreichbar. Von außen geht es über einen SSH-Tunnel:
@@ -175,17 +202,80 @@ ssh -p <ssh-port> -L 8025:localhost:8025 <benutzer>@<server>
 
 Danach im eigenen Browser http://localhost:8025 öffnen.
 
+## Auf dem Server einrichten (BW Cloud)
+
+Voraussetzung: ein eigener SSH-Schlüssel, dessen öffentlicher Teil beim Betreuer hinterlegt ist. Login, Port und Benutzer kennt das Team.
+
+```bash
+ssh -i <pfad-zum-privaten-schlüssel> -p <ssh-port> <benutzer>@<server>
+```
+
+### 1. Repository klonen
+
+```bash
+git clone https://github.com/ProVaCaSy/Deployment.git
+cd Deployment
+```
+
+### 2. .env.bwcloud mit zufälligen Passwörtern anlegen
+
+Die Passwörter erzeugt der Server selbst, sie erscheinen nicht im Terminal. `umask 077` sorgt dafür, dass nur der eigene Benutzer die Datei lesen darf.
+
+```bash
+umask 077
+cat > .env.bwcloud <<EOF
+APP_DB_PASSWORD=$(openssl rand -hex 24)
+KC_DB_PASSWORD=$(openssl rand -hex 24)
+KC_ADMIN_PASSWORD=$(openssl rand -hex 24)
+APP_DOMAIN=provacasy.hs-esslingen.com
+API_DOMAIN=api.provacasy.hs-esslingen.com
+AUTH_DOMAIN=auth.provacasy.hs-esslingen.com
+IMAGE_TAG=latest
+EOF
+umask 022
+```
+
+Das Admin-Passwort von Keycloak bei Bedarf auf dem Server nachsehen: `grep KC_ADMIN_PASSWORD .env.bwcloud`.
+
+### 3. Starten
+
+```bash
+docker compose --env-file .env.bwcloud pull
+docker compose --env-file .env.bwcloud up -d
+docker compose --env-file .env.bwcloud logs caddy | grep "certificate obtained"
+```
+
+Beim ersten Start holt Caddy für jede der drei Domains ein Zertifikat bei Let's Encrypt.
+
+### 4. Von außen prüfen
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://provacasy.hs-esslingen.com/                    # 308 auf https
+curl -s -o /dev/null -w "%{http_code}\n" https://provacasy.hs-esslingen.com/                   # 200
+curl -s -o /dev/null -w "%{http_code}\n" https://api.provacasy.hs-esslingen.com/api/users/me   # 401 ohne Token
+curl -s -o /dev/null -w "%{http_code}\n" https://auth.provacasy.hs-esslingen.com/admin/        # 403, Admin ist gesperrt
+```
+
+Danach die Demo-Konten anlegen (siehe Schritt 5 oben).
+
+### 5. Neue Version einspielen
+
+```bash
+cd ~/Deployment
+git pull
+docker compose --env-file .env.bwcloud pull
+docker compose --env-file .env.bwcloud up -d
+```
+
+`git pull` holt Änderungen an Compose, Caddy und Realm, `pull` die neuen Images. `up -d` startet nur geänderte Container neu, die Daten bleiben erhalten.
+
+> **Wichtig:** Auf dem Server nie `down -v` ausführen. Das löscht die Datenbanken, alle Konten in Keycloak und die Zertifikate (Let's Encrypt begrenzt, wie oft man neue holen darf). Der Server hat keine Backups.
+
 ## Images aus GitHub Packages
 
 `docker compose pull` lädt `ghcr.io/provacasy/backend` und `ghcr.io/provacasy/frontend`. Die Pipelines bauen sie nach jedem Merge auf `main` mit den Tags `latest` und der Commit-SHA. Eine bestimmte Version läuft mit `IMAGE_TAG` in der `.env.bwcloud`.
 
-Meldet `docker compose pull` den Fehler `denied` oder `unauthorized`, ist das Paket privat. Dann mit einem eigenen GitHub Personal Access Token (Scope `read:packages`) anmelden und den Token als Passwort eingeben:
-
-```bash
-docker login ghcr.io -u <github-benutzername>
-```
-
-Den Token nie ins Repository oder in die `.env.bwcloud` schreiben.
+Die Pakete sind öffentlich, `docker compose pull` braucht keine Anmeldung. Meldet es trotzdem `denied` oder `unauthorized`, ist das Paket wieder privat. Die Sichtbarkeit stellen Organisations-Admins in GitHub unter Package settings um.
 
 ## Häufige Fehler
 
@@ -199,7 +289,7 @@ Den Token nie ins Repository oder in die `.env.bwcloud` schreiben.
 | Kein HTTPS auf dem Server, Caddy meldet Fehler beim Zertifikat | Die Domain zeigt nicht auf den Server oder Port 80/443 ist nicht erreichbar. | `docker compose --env-file .env.bwcloud logs caddy` ansehen, Domains in der `.env.bwcloud` prüfen. Nicht ständig neu starten, Let's Encrypt sperrt nach zu vielen Versuchen. |
 | Änderungen an `hse-realm.json` wirken nicht | Der Realm wird nur importiert, wenn er noch nicht existiert. | `down -v` und neu starten. Löscht die Daten. |
 | Backend antwortet mit `401`, obwohl man eingeloggt ist | Der Aussteller (`iss`) im Token passt nicht zur `issuer-uri` im Backend. | `AUTH_DOMAIN` in der `.env.bwcloud` prüfen. |
-| `denied` oder `unauthorized` beim Pull | Das Paket in GitHub Packages ist privat. | `docker login ghcr.io` (siehe oben). |
+| `denied` oder `unauthorized` beim Pull | Das Paket in GitHub Packages ist privat. | Sichtbarkeit des Pakets in GitHub prüfen (siehe oben). |
 | `manifest unknown` oder `not found` beim Pull | Das Image wurde noch nie gebaut. | Pipeline auf `main` abwarten oder im jeweiligen Repo lokal bauen, zum Beispiel `docker build -t ghcr.io/provacasy/frontend:latest .` und dann `docker compose --env-file .env.bwcloud up -d` ohne `pull`. |
 | `permission denied` bei `/var/run/docker.sock` (Linux) | Die Sitzung kennt die Gruppe `docker` noch nicht. | Neu anmelden oder `newgrp docker`. |
 | `./mvnw verify` findet keine Datenbank | Die Dev-Umgebung läuft nicht. | Zuerst `docker compose -f docker-compose.dev.yml up -d`. |
@@ -207,7 +297,7 @@ Den Token nie ins Repository oder in die `.env.bwcloud` schreiben.
 
 ## Hinweise
 
-- Die Zugangsdaten und Demo-Benutzer gelten nur für die lokale Entwicklung.
+- Die Demo-Benutzer mit Passwort gleich Benutzername gelten nur für die lokale Entwicklung. Auf dem Server gibt es nur die Demo-Konten aus dem Skript.
 - Die `.env.bwcloud` (Vorlage: `.env.example`) ist für die Test-VM gedacht und steht in der `.gitignore`. Lokal wird keine Env-Datei gebraucht.
 - Wer noch eine `.env` von früher im Ordner `Deployment` hat, benennt sie um: `mv .env .env.bwcloud` (Windows: `ren .env .env.bwcloud`).
 - `V1__init.sql` im Backend nach dem Merge nicht mehr ändern. Schemaänderungen kommen in eine neue Datei `V2__...sql`.
